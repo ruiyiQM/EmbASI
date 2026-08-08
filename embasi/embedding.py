@@ -2,7 +2,6 @@
 from abc import ABC, abstractmethod
 from embasi.parallel_utils import root_print
 from embasi.qmcode_input_directives import ase_calc_parameter_setter
-import scalapack4py.npscal.math_utils.operations as op
 import copy
 import time
 import numpy as np
@@ -618,8 +617,9 @@ class ProjectionEmbedding(EmbeddingBase):
 
         """
         from embasi.roothan_hall_eigensolver import hamiltonian_eigensolv, calculate_densmat, overlap_illcondition_check
-        from embasi.roothan_hall_eigensolver_scalapack import hamiltonian_eigensolv_parallel, overlap_illcondition_check_parallel
-        from scalapack4py.npscal.math_utils.npscal2npscal import eig, svd
+        if self.parallel:
+            from embasi.roothan_hall_eigensolver_scalapack import hamiltonian_eigensolv_parallel, overlap_illcondition_check_parallel
+            from scalapack4py.npscal.math_utils.npscal2npscal import eig, svd
         from embasi.parallel_utils import mpi_bcast_matrix
         import copy
         # TODO: @SPIN AND K-POINT LOOP - and needs syncing?? - SHOULD WE JUST PLACE THE LOOP AROUND THIS ROUTINE?
@@ -1185,9 +1185,10 @@ class ProjectionEmbedding(EmbeddingBase):
 
         # And finally, now all the work is done, clear the ScaLAPACK
         # registers in case another calculation is ran.
-        from scalapack4py.npscal.blacs_ctxt_management import CTXT_Register, DESCR_Register
-        CTXT_Register.clear_register()
-        DESCR_Register.clear_register()
+        if self.parallel:
+            from scalapack4py.npscal.blacs_ctxt_management import CTXT_Register, DESCR_Register
+            CTXT_Register.clear_register()
+            DESCR_Register.clear_register()
 
 
 class FrozenDensityEmbedding(EmbeddingBase):
@@ -1251,8 +1252,8 @@ class FrozenDensityEmbedding(EmbeddingBase):
         low_level_calculator = \
             self.param_setter_ll.set_embasi_calculation_type(low_level_calculator,
                                                              "frozendensity-readandwrite")
-        initial_calculator = \
-            self.param_setter_ll.set_embasi_calculation_type(high_level_calculator,
+        high_level_calculator = \
+            self.param_setter_hl.set_embasi_calculation_type(high_level_calculator,
                                                              "frozendensity-readandwrite")
 
         self.set_layer(atoms, "MU0", initial_calculator,
@@ -1546,4 +1547,3 @@ class ONIOMSubtractiveEmbedding(EmbeddingBase):
         root_print(f" " )
         root_print(f" -----------======================--------- " )
         root_print(f" " )
-

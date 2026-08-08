@@ -4,10 +4,32 @@ from ctypes import POINTER, byref, c_int, c_int64, c_int32, c_bool, \
 from asi4py.pyasi import triang2herm_inplace, triang_packed2full_hermit, matrix_asi_to_numpy
 from embasi.parallel_utils import root_print
 from mpi4py import MPI
-from scalapack4py.npscal import NPScal
-from scalapack4py.npscal.blacs_ctxt_management import DESCR_Register, CTXT_Register
-from scalapack4py.npscal.blacs_ctxt_management import BLACSContextManager, BLACSDESCRManager
-from scalapack4py.array_types import nullable_ndpointer, ctypes2ndarray
+try:
+    from scalapack4py.npscal import NPScal
+    from scalapack4py.npscal.blacs_ctxt_management import DESCR_Register, CTXT_Register
+    from scalapack4py.npscal.blacs_ctxt_management import BLACSContextManager, BLACSDESCRManager
+    from scalapack4py.array_types import ctypes2ndarray
+except ImportError:
+    class _ScalapackUnavailable:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("ScaLAPACK support requires the optional scalapack4py package")
+
+        @classmethod
+        def check_register(cls, *args, **kwargs):
+            raise RuntimeError("ScaLAPACK support requires the optional scalapack4py package")
+
+        @classmethod
+        def get_register(cls, *args, **kwargs):
+            raise RuntimeError("ScaLAPACK support requires the optional scalapack4py package")
+
+    NPScal = _ScalapackUnavailable
+    DESCR_Register = _ScalapackUnavailable
+    CTXT_Register = _ScalapackUnavailable
+    BLACSContextManager = _ScalapackUnavailable
+    BLACSDESCRManager = _ScalapackUnavailable
+
+    def ctypes2ndarray(*args, **kwargs):
+        raise RuntimeError("ScaLAPACK support requires the optional scalapack4py package")
 import traceback, sys
 import tracemalloc
 import numpy as np
@@ -110,10 +132,6 @@ def dm_saving_callback(aux, iK, iS, descr, data, matrix_descr_ptr):
                                  ScaLAPACK arrays"""
             assert matrix_descr_ptr.contents.matrix_type == 1, \
                 "Triangular packed storage is supported only for hermitian matrices"
-            data = asi.scalapack.gather_numpy(descr, data, asi.matrix_shape)
-
-            data = matrix_asi_to_numpy(asi, descr, data, matrix_descr_ptr)
-
             uplo = {1:'L',2:'U'}[matrix_descr_ptr.contents.storage_type]
             data = triang_packed2full_hermit(data, asi.n_basis,
                                              asi.is_hamiltonian_real, uplo)
@@ -280,11 +298,9 @@ def ham_saving_callback(aux, iK, iS, descr, data, matrix_descr_ptr):
                                              asi.is_hamiltonian_real, uplo)
 
         if data is not None:
-            #assert len(data.shape) == 2
-            if not (asi.ham_count in storage_dict.keys()):
-                storage_dict[asi.ham_count] = {}
-
             if asi.ham_count <= 2:
+                if not (asi.ham_count in storage_dict.keys()):
+                    storage_dict[asi.ham_count] = {}
                 storage_dict[asi.ham_count][(PiS, PiK)] = data
 
                 if (iS*iK) == (asi.n_local_ks):
@@ -493,6 +509,12 @@ def matrix_loading_callback(aux, iK, iS, descr, data, matrix_descr_ptr):
     try:
         asi, storage_dict, flag_huz, ctxt_tag, descr_tag, label = cast(aux, py_object).value
 
+        def mark_accepted_callback():
+            if label == 'DM init':
+                asi.dm_init_count = getattr(asi, 'dm_init_count', 0) + 1
+            elif label == 'Modify H':
+                asi.modify_hamiltonian_count = getattr(asi, 'modify_hamiltonian_count', 0) + 1
+
         # Python-indexed spin and kpts:
         PiS = iS - 1
         PiK = iK - 1
@@ -510,14 +532,20 @@ def matrix_loading_callback(aux, iK, iS, descr, data, matrix_descr_ptr):
                 m = asi.huzinaga_eq[(PiS, PiK)]
         else:
             if ((ctxt_tag is None) and (descr_tag is None)):
-                m = np.asfortranarray(storage_dict[PiS, PiK]) if asi.scalapack.is_root(descr) else None
+                m = np.asfortranarray(storage_dict[PiS, PiK])
             else:
                 m = storage_dict[PiS, PiK]
 
         # ASI_STORAGE_TYPE_TRIL,ASI_STORAGE_TYPE_TRIU
         if (matrix_descr_ptr.contents.storage_type not in {1,2}):
             if ((ctxt_tag is None) and (descr_tag is None)):
-                asi.scalapack.scatter_numpy(m, descr, data, asi.hamiltonian_dtype)
+                if m is None:
+                    return 0
+                source = np.asarray(m, dtype=asi.hamiltonian_dtype).reshape(-1, order='F')
+                if np.iscomplexobj(source):
+                    source = source.view(np.float64)
+                target = np.ctypeslib.as_array(data, shape=(source.size,))
+                target[:] = source
             else:
                 if not(CTXT_Register.check_register(ctxt_tag)):
                     raise Exception("Context not recognised")
@@ -534,9 +562,13 @@ def matrix_loading_callback(aux, iK, iS, descr, data, matrix_descr_ptr):
                                        m.loc_array, 1, 1, src_descr,
                                        data, 1, 1, dest_descr,
                                        dest_descr.ctxt)
+            mark_accepted_callback()
             return 1
         else:
+            if ((ctxt_tag is None) and (descr_tag is None)):
+                raise RuntimeError("serial matrix loading requires dense full ASI storage")
             asi.scalapack.scatter_numpy(m, descr, data, asi.hamiltonian_dtype)
+            mark_accepted_callback()
             return 1 # signal that  matrix has been loaded
 
         # Set to empty dictionary again for re-population

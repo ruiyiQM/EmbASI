@@ -2,6 +2,11 @@ from embasi.parallel_utils import root_print
 import numpy as np
 import time
 
+try:
+    import scalapack4py.npscal.math_utils.operations as op
+except ImportError:
+    op = np
+
 class DIIS():
 
     def __init__(self, init_update_matrix, hist_len=5, mixing_step=1.0, iter_mixing_start=8, debug=False):
@@ -41,8 +46,6 @@ class DIIS():
             self.curr_hist_len += 1
 
     def get_coeff_matrix(self):
-
-        import scalapack4py.npscal.math_utils.operations as op
 
         if len(self.update_matrix_err_hist) == 0:
             return None
@@ -91,7 +94,6 @@ class DIIS():
 
     def diis_step(self, update_matrix, coeff_mat=None):
 
-        import scalapack4py.npscal.math_utils.operations as op
         import time
 
         self.niter_tot += 1
@@ -144,4 +146,3 @@ class DIIS():
         self.prev_opt_in = output.copy()
 
         return output, coeffs
-

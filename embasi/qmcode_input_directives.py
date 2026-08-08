@@ -1,10 +1,10 @@
 from abc import ABC, abstractmethod
 
 # Valid ASI Flavours
-ASI_flavour = {"Dummy": 0, "FHIaims": 1, "DFTB+": 2}
+ASI_flavour = {"Dummy": 0, "FHIaims": 1, "DFTB+": 2, "ABACUS": 3}
 
 # Implemented calculators
-implemented_calculators = ["Aims"]
+implemented_calculators = ["Aims", "Abacus"]
 
 class ase_calc_parameter_setter(ABC):
 
@@ -218,6 +218,71 @@ class Aims_param_setter(ase_calc_parameter_setter):
         return calc
 
 
+class Abacus_param_setter(ase_calc_parameter_setter):
+    """Translate EmbASI workflow settings to the ABACUS ASE calculator.
+
+    ABACUS represents a charged cell through an electron-count delta rather
+    than a signed ``charge`` keyword.  Ghost centers are carried on the ASE
+    ``Atoms.info`` dictionary and are consumed by the ABACUS ``abacuslite``
+    STRU writer.
+    """
+
+    @property
+    def asi_flavour(self):
+        return ASI_flavour["ABACUS"]
+
+    def set_noscf_calc_params(self, calc):
+        calc.parameters['calculation'] = 'scf'
+        calc.parameters['scf_nmax'] = 1
+        calc.parameters['mixing_beta'] = 0.0
+        self.set_embasi_calculation_type(calc, "total_energy_only")
+        return calc
+
+    def set_ghost_atoms(self, calc, atoms, ghost_list):
+        if len(atoms) != len(ghost_list):
+            raise ValueError("ghost_list length must match the number of atoms")
+        atoms.info['ghosts'] = [bool(value) for value in ghost_list]
+        return calc
+
+    def set_postscf_keyword(self, calc, postscf_method):
+        if postscf_method is not None:
+            raise NotImplementedError("ABACUS EmbASI does not yet support post-SCF methods")
+        return calc
+
+    def set_scalapack_blocksize(self, calc, scalapack_blocksize):
+        # ABACUS chooses its distributed-matrix block size internally.
+        return calc
+
+    def set_embasi_calculation_type(self, calc, calc_type):
+        supported = {
+            "ks_fullscf",
+            "total_energy_only",
+            "full_scf_embed",
+            "frozendensity-write",
+            "frozendensity-readandwrite",
+        }
+        if calc_type not in supported:
+            raise ValueError("Unsupported ABACUS EmbASI calculation type: " + str(calc_type))
+        calc.embasi_calculation_type = calc_type
+        return calc
+
+    def override_basis_order(self, calc):
+        calc.parameters['symmetry'] = 0
+        calc.parameters['gamma_only'] = 1
+        return calc
+
+    def set_qm_localise(self, calc):
+        raise NotImplementedError("ABACUS EmbASI does not yet support QM-code orbital localisation")
+
+    def set_qm_total_charge(self, calc, charge):
+        electron_delta = -float(charge)
+        if electron_delta == 0.0:
+            calc.parameters.pop('nelec_delta', None)
+        else:
+            calc.parameters['nelec_delta'] = electron_delta
+        return calc
+
+
 
 def ase_calc_parameter_setter(calc):
     """Gets the ASE Calculator setting class for a given ASE Calculator implementation
@@ -241,6 +306,8 @@ def ase_calc_parameter_setter(calc):
 
     if type(calc).__name__ == "Aims":
         ASE_parameter_setter = Aims_param_setter()
+    elif type(calc).__name__ == "Abacus":
+        ASE_parameter_setter = Abacus_param_setter()
     else:
         raise Exception("ASE Calculator setter not found.")
 

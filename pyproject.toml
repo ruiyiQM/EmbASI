@@ -20,8 +20,10 @@ classifiers = [
 dependencies = [
              "ase==3.24.0",
 	     "asi4py>=1.4.5",
-	     "scalapack4py>=0.2.0",
 ]
+
+[project.optional-dependencies]
+distributed = ["scalapack4py>=0.2.0"]
 
 
 [project.urls]

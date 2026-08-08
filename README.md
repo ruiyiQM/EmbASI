@@ -15,6 +15,9 @@ EmbASI is a python-based wrapper for QM/QM embedding simulations using the ASI (
 - asi4py >=2.4.1
 - Shared-object library for relevant QM driver
 
+Serial dense-matrix calculations do not require `scalapack4py`. Install the
+`embasi[distributed]` extra for BLACS/ScaLAPACK calculations.
+
 # Extending the EmbASI to new Codebases
 
 Extending the EmbASI workflow to your own codebase requires some modification of your codebase. These modification control the export and import of data structures, as supported by the ASI API.
@@ -22,4 +25,3 @@ Extending the EmbASI workflow to your own codebase requires some modification of
 Instructions for implementing the ASI API and EmbASI specific directives are provided at:
 [Documentation and template files for implementing the ASI API](https://gitlab.com/pvst/asi/-/tree/main/src/dev_templates/fortran?ref_type=heads)
 [Documentation for implementing EmbASI](https://tamm-cci.github.io/EmbASI/dev_guide.html)
-

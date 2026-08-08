@@ -1,5 +1,4 @@
 from asi4py.asecalc import ASI_ASE_calculator
-import scalapack4py.npscal.math_utils.operations as op
 import numpy as np
 import time
 from mpi4py import MPI
@@ -7,10 +6,17 @@ from mpi4py import MPI
 from embasi.parallel_utils import root_print, mpi_bcast_matrix_storage, \
     mpi_bcast_integer
 from embasi.ks_array import SpinKpointArray
-from embasi.qmcode_input_directives import ase_calc_parameter_setter
+from embasi.qmcode_input_directives import ase_calc_parameter_setter, ASI_flavour
 
-from scalapack4py.npscal import NPScal
-from typing import overload, Union
+try:
+    from scalapack4py.npscal import NPScal
+except ImportError:
+    class NPScal:
+        """Placeholder type used only to register optional parallel overloads."""
+
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("ScaLAPACK support requires the optional scalapack4py package")
+from typing import overload
 from functools import singledispatch, singledispatchmethod
 
 # Development purposes
@@ -53,12 +59,16 @@ class AtomsEmbed():
     no_scf: bool
         Old control flow for terminating the QM code at the first SCF 
         step.
+    diabatic_state: int
+        Zero-based diabatic PES branch selected by an ABACUS ASI provider.
+        Energy and force couplings are not evaluated.
 
     """
 
     def __init__(self, atoms, initial_calc, embed_mask, ghosts=0,
                  outdir='asi.calc', no_scf=False, ctxt_tag=None,
-                 descr_tag=None, huzinaga=False, insert_embedding_region=True):
+                 descr_tag=None, huzinaga=False, insert_embedding_region=True,
+                 diabatic_state=0):
 
         self.atoms = atoms.copy()
         self.initial_embed_mask = embed_mask
@@ -93,19 +103,27 @@ class AtomsEmbed():
             self.reorder_atoms_from_embed_mask()
             self.atoms.info['embedding_mask'] = self.embed_mask
 
+        from copy import deepcopy
+
         self.param_setter = ase_calc_parameter_setter(initial_calc)
         self.initial_calc = initial_calc
+        # Some workflows call run() directly because the calculator already
+        # carries a backend-specific mode (for example, frozen-density write).
+        self.runtime_calc = deepcopy(initial_calc)
 
         self.truncate = False
         self.density_matrix_in = None
         self.fock_embedding_matrix = None
 
         self.no_scf = no_scf
+        self.diabatic_state = int(diabatic_state)
+        if self.diabatic_state < 0:
+            raise ValueError("diabatic_state must be non-negative")
 
         if self.embed_mask is not None:
             if isinstance(ghosts, int):
                 ghosts = [ghosts]
-            self.ghost_list = [(at in [ghosts]) for at in self.embed_mask]
+            self.ghost_list = [(at in ghosts) for at in self.embed_mask]
         else:
             self.ghost_list = [False]*len(atoms)
 
@@ -141,10 +159,14 @@ class AtomsEmbed():
 
         # Set the calculator to accept the total charge for the given fragment
         calc = self.param_setter.set_qm_total_charge(calc, -float(total_charge))
-        calc = self.param_setter.set_ghost_atoms(calc, self.atoms, self.ghost_list_calc)
+        # ASIlib owns the Atoms copy passed to the ASE input writer. Apply the
+        # ghost mask to that exact object so backends such as ABACUS can encode
+        # empty species in STRU.
+        calc = self.param_setter.set_ghost_atoms(calc, asi.atoms, self.ghost_list_calc)
 
         # Ensure the Aims template shares the input parameters of the calculator object
-        calc.template.parameters = calc.parameters
+        if hasattr(calc, "template"):
+            calc.template.parameters = calc.parameters
 
         calc.write_inputfiles(asi.atoms, properties=['energy'])
 
@@ -246,8 +268,9 @@ class AtomsEmbed():
 
         return SpinKpointArray(new_spinks_mat, spinks_mat.n_spins, spinks_mat.n_kpoints)
 
-    @full_mat_to_truncated.register
-    def _(self, full_mat: Union[np.ndarray | NPScal]):
+    @full_mat_to_truncated.register(np.ndarray)
+    @full_mat_to_truncated.register(NPScal)
+    def _(self, full_mat):
         """Converts a matrix quantity from a full to a truncated basis
 
         Deletes matrix elements which are not part of the active region,
@@ -375,8 +398,9 @@ class AtomsEmbed():
 
         return SpinKpointArray(new_spinks_mat, spinks_mat.n_spins, spinks_mat.n_kpoints)
 
-    @truncated_mat_to_full.register
-    def _(self, trunc_mat: Union[np.ndarray | NPScal]):
+    @truncated_mat_to_full.register(np.ndarray)
+    @truncated_mat_to_full.register(NPScal)
+    def _(self, trunc_mat):
         """Converts a matrix quantity from a truncated to a full basis
 
         Maps matrix elements of give basis functions to their corresponding
@@ -498,6 +522,9 @@ class AtomsEmbed():
 
         """
 
+        if self.param_setter.asi_flavour != ASI_flavour["FHIaims"]:
+            return
+
         with open(self.outdir+'/asi.log', 'r') as output:
 
             lines = output.readlines()
@@ -601,8 +628,9 @@ class AtomsEmbed():
         """
         from copy import copy, deepcopy
         import time
-        from embasi.roothan_hall_eigensolver_scalapack import hamiltonian_eigensolv_parallel
         from embasi.roothan_hall_eigensolver import hamiltonian_eigensolv
+        if self.parallel:
+            from embasi.roothan_hall_eigensolver_scalapack import hamiltonian_eigensolv_parallel
 
         def calculate_abs_trunc_huzinaga_projector(atomsembed):
 
@@ -720,6 +748,65 @@ class AtomsEmbed():
         self.embedding_ham_in = None
         self.density_matrix_in = None
 
+    def _validate_abacus_provider_result(self, asi,
+                                         require_hamiltonian_injection=False,
+                                         require_dm_initial=False):
+        """Reject the deterministic ABACUS ABI fallback as a physical run.
+
+        The standalone ABACUS ASI library deliberately exposes a zero-basis
+        fallback when no native LCAO provider has been registered.  Continuing
+        past that point would either fail with a misleading matrix-index error
+        or, worse, make a zero energy look like an embedding result.
+        """
+        if self.param_setter.asi_flavour != ASI_flavour["ABACUS"]:
+            return
+
+        if asi.n_basis <= 0:
+            raise RuntimeError(
+                "ABACUS ASI returned zero basis functions. "
+                "libabacus_asi is running its ABI-only fallback; register a "
+                "physical ABACUS LCAO/FDE provider before running EmbASI/FODFT."
+            )
+        if asi.is_scf_converged is not True:
+            raise RuntimeError("The ABACUS ASI provider did not report a converged SCF calculation.")
+        if asi.ham_count < 3:
+            raise RuntimeError(
+                "The ABACUS ASI provider exported fewer than the three Hamiltonian "
+                "snapshots required by EmbASI."
+            )
+        if asi.dm_count < 1:
+            raise RuntimeError("The ABACUS ASI provider did not export a density matrix.")
+        if not asi.overlap_storage:
+            raise RuntimeError("The ABACUS ASI provider did not export an overlap matrix.")
+        if (require_hamiltonian_injection
+                and getattr(asi, "modify_hamiltonian_count", 0) < 1):
+            raise RuntimeError(
+                "The ABACUS ASI provider did not apply the embedding Hamiltonian "
+                "inside an SCF iteration."
+            )
+        if require_dm_initial and getattr(asi, "dm_init_count", 0) != 1:
+            raise RuntimeError(
+                "The ABACUS ASI provider did not consume exactly one initial density matrix."
+            )
+
+    def _normalize_abacus_density_history(self, asi):
+        """Keep the final ABACUS SCF density as the single physical result.
+
+        EmbASI historically interpreted two exported density matrices as
+        separately localized subsystem densities. ABACUS instead exports one
+        ordinary density after every SCF iteration, so retaining keys 0 and 1
+        would incorrectly turn a restart DM into a Python list.
+        """
+        if self.param_setter.asi_flavour != ASI_flavour["ABACUS"]:
+            return
+        if not asi.dm_storage:
+            return
+        final_index = max(asi.dm_storage)
+        final_density = asi.dm_storage[final_index]
+        asi.dm_storage.clear()
+        asi.dm_storage[0] = final_density
+        asi.dm_count = 1
+
     def run(self, ev_corr_scf=False, ev_corr_scf_final_density=False, emb_pot_scf=False, close_calc=True):
         """Invokes the ASI_run() call and extracts matrix quantities
 
@@ -743,8 +830,9 @@ class AtomsEmbed():
                                                         ham_saving_and_huzinaga_callback, \
                                                         ovlp_saving_callback, \
                                                         matrix_loading_callback
-        from embasi.roothan_hall_eigensolver_scalapack import hamiltonian_eigensolv_parallel
         from embasi.roothan_hall_eigensolver import hamiltonian_eigensolv
+        if self.parallel:
+            from embasi.roothan_hall_eigensolver_scalapack import hamiltonian_eigensolv_parallel
 
         root_print(f'Calculation {self.outdir}...')
 
@@ -769,6 +857,8 @@ class AtomsEmbed():
                                                  self.atoms,
                                                  work_dir=self.outdir)
 
+        self.atoms.calc.asi.set_diabatic_state(self.diabatic_state)
+
         # Explicitly set function pointers to NULL to avoid
         # previously set function pointers from passing into
         # the present calculation.
@@ -778,6 +868,8 @@ class AtomsEmbed():
         self.atoms.calc.asi.register_hamiltonian_callback(0, 0)
         self.atoms.calc.asi.register_set_hamiltonian_callback(0, 0)
         self.atoms.calc.asi.register_modify_hamiltonian_callback(0, 0)
+        self.atoms.calc.asi.dm_init_count = 0
+        self.atoms.calc.asi.modify_hamiltonian_count = 0
 
         # Register the relevant callbacks
         # self.atoms.calc.asi.keep_overlap = True
@@ -850,6 +942,20 @@ class AtomsEmbed():
                                                                      'Modify H'))
 
         E0 = self.atoms.get_potential_energy()
+
+        try:
+            self._validate_abacus_provider_result(
+                self.atoms.calc.asi,
+                require_hamiltonian_injection=(
+                    self.fock_embedding_matrix is not None and emb_pot_scf
+                ),
+                require_dm_initial=(self.density_matrix_in is not None),
+            )
+            self._normalize_abacus_density_history(self.atoms.calc.asi)
+        except Exception:
+            if close_calc:
+                self.atoms.calc.asi.close()
+            raise
 
         self.n_local_ks = self.atoms.calc.asi.n_local_ks
         self.n_kpoints = self.atoms.calc.asi.n_kpts
@@ -988,8 +1094,9 @@ class AtomsEmbed():
         file parsing for each code, but adds extra expense. TODO: Add
         eigenvalue sum to the ASI API.
         """
-        from embasi.roothan_hall_eigensolver_scalapack import hamiltonian_eigensolv_parallel
         from embasi.roothan_hall_eigensolver import hamiltonian_eigensolv
+        if self.parallel:
+            from embasi.roothan_hall_eigensolver_scalapack import hamiltonian_eigensolv_parallel
 
         if self.truncate:
             post_calc_ham = self.full_mat_to_truncated(self.hamiltonian_total)
@@ -1000,15 +1107,15 @@ class AtomsEmbed():
 
         if ((self.fock_embedding_matrix is not None) and (emb_pot_scf)):
             if hasattr(self.atoms.calc.asi, "huzinaga_eq"):
-                for spin in range(self.n_kpoints):
+                for spin in range(self.n_spins):
                     for kpt in range(self.n_kpoints):
                         post_calc_ham[spin, kpt] = post_calc_ham[spin, kpt] + \
                             self.atoms.calc.asi.huzinaga_eq[(spin, kpt)]
             else:
                 if self.truncate:
-                    post_calc_ham[spin, kpt] = post_calc_ham + self.fock_embedding_matrix_trunc
+                    post_calc_ham = post_calc_ham + self.fock_embedding_matrix_trunc
                 else:
-                    post_calc_ham[spin, kpt] = post_calc_ham + self.fock_embedding_matrix
+                    post_calc_ham = post_calc_ham + self.fock_embedding_matrix
 
         nelecs = self.input_fragment_nelectrons
         if self.parallel:

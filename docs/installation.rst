@@ -6,7 +6,7 @@ Requirements
 ____________________
 
 * A shared-object library for a supported QM driver (`FHI-aims <https://fhi-aims.org>`_)
-* `asi4py >= 1.3.0 <https://pvst.gitlab.io/asi/>`_
+* `asi4py >= 1.4.5 <https://pvst.gitlab.io/asi/>`_
 * `ASE <= 2.22.1 <https://wiki.fysik.dtu.dk/ase/>`_
 
 Embasi Installation

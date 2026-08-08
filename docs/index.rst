@@ -15,6 +15,7 @@ The software is currently under active development and is subject to change.
    :caption: Contents:
 
    installation
+   abacus_compatibility
    tutorial-1
    tutorial-2
    dev_guide
